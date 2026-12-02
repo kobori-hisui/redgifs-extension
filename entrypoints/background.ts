@@ -14,6 +14,7 @@ import {
 import type { RgRequest, RgResponse } from '../utils/messages';
 import { activateWithKey, authorizePremiumAction, getInstallId, readLicense, refreshLicense, releaseLicense } from '../utils/license';
 import type { PremiumDeps } from '../utils/premium-api';
+import { DOWNLOAD_ALL_JOB_KEY, isDownloadAllJob, type DownloadAllJob } from '../utils/download-job';
 
 const ID_RE = /^[\w-]+$/;
 const REDGIFS_API = 'https://api.redgifs.com/v2';
@@ -553,6 +554,41 @@ const premiumDeps: PremiumDeps = {
   startVideoDownload: (id, url, metadata) => startVideoDownload(id, url, metadata),
 };
 
+// «Descargar todo» corre aquí, no en el popup: el popup se destruye al cerrarlo y, si la tanda
+// dependiera de su respuesta, se perdería el avance. El estado va a storage para que el popup
+// lo recupere al reabrirse, y un latido mantiene vivo el service worker mientras dura la tanda.
+let downloadAllRunning = false;
+const KEEPALIVE_MS = 20_000;
+
+async function writeDownloadJob(job: DownloadAllJob): Promise<void> {
+  await browser.storage.local.set({ [DOWNLOAD_ALL_JOB_KEY]: job }).catch(() => undefined);
+}
+
+async function startDownloadAllJob(): Promise<RgResponse> {
+  if (downloadAllRunning) {
+    const current = (await browser.storage.local.get(DOWNLOAD_ALL_JOB_KEY))[DOWNLOAD_ALL_JOB_KEY];
+    return { ok: true, total: isDownloadAllJob(current) ? current.total : 0 };
+  }
+  downloadAllRunning = true;
+  const total = (await listLinks()).length;
+  await writeDownloadJob({ state: 'running', total, startedAt: Date.now() });
+  // Cualquier llamada a la API de extensiones reinicia el temporizador de inactividad del worker.
+  const keepAlive = setInterval(() => void browser.runtime.getPlatformInfo().catch(() => undefined), KEEPALIVE_MS);
+  void (async () => {
+    try {
+      const { queued, failed, withoutMetadata } = await premium.downloadAll(premiumDeps);
+      await writeDownloadJob({ state: 'done', total, queued, failed, withoutMetadata, finishedAt: Date.now() });
+    } catch (err) {
+      console.error('[RG Scroller] Descargar todo falló', err);
+      await writeDownloadJob({ state: 'error', total, error: err instanceof Error ? err.message : String(err), finishedAt: Date.now() });
+    } finally {
+      clearInterval(keepAlive);
+      downloadAllRunning = false;
+    }
+  })();
+  return { ok: true, total };
+}
+
 async function handle(msg: RgRequest): Promise<RgResponse> {
   switch (msg.type) {
     case 'RG_LICENSE_GET':
@@ -638,8 +674,7 @@ async function handle(msg: RgRequest): Promise<RgResponse> {
     case 'RG_DOWNLOAD_ALL': {
       if (!HAS_PREMIUM) throw new Error('Not available in the basic edition');
       await requirePremium();
-      const { queued, failed, withoutMetadata } = await premium.downloadAll(premiumDeps);
-      return { ok: true, queued, failed, without_metadata: withoutMetadata };
+      return startDownloadAllJob();
     }
     case 'RG_IMPORT_DB': {
       const { imported, updated, total } = await importDb(base64ToBytes(msg.base64));
@@ -659,6 +694,13 @@ async function handle(msg: RgRequest): Promise<RgResponse> {
 export default defineBackground(() => {
   // Crea el installId en la instalación y deja el estado de licencia al día.
   void getInstallId().then(() => readLicense()).catch(() => undefined);
+  // Si el navegador cerró el worker en plena tanda, el registro quedaría «running» para siempre.
+  void browser.storage.local.get(DOWNLOAD_ALL_JOB_KEY).then(values => {
+    const job = values[DOWNLOAD_ALL_JOB_KEY];
+    if (isDownloadAllJob(job) && job.state === 'running' && !downloadAllRunning) {
+      void writeDownloadJob({ state: 'error', total: job.total, error: 'interrupted', finishedAt: Date.now() });
+    }
+  }).catch(() => undefined);
   void browser.runtime.onInstalled.addListener(() => void getInstallId().catch(() => undefined));
   browser.runtime.onMessage.addListener((message: RgRequest, sender, sendResponse) => {
     if (HAS_PREMIUM && message.type === 'RG_REDDIT_MENU_OPEN') {

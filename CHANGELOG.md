@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.6](https://github.com/softwarePhoenixbox/redgifs-extension/compare/redgifs-extension-v0.3.5...redgifs-extension-v0.3.6) (2026-12-02)
+
+### Fixed
+
+* «Descargar todo»: al cerrar el popup durante la descarga se perdía el avance y, al reabrirlo, había que empezar de nuevo. La tanda dependía de la respuesta que esperaba el popup, que se destruye al cerrarse. Ahora la controla el background: el popup solo la inicia y responde al instante, y se puede cerrar sin que se interrumpa.
+* Chrome (MV3): se mantiene vivo el service worker mientras dura la tanda para que no se apague a mitad de una descarga larga.
+
+### Changed
+
+* popup: el estado de «Descargar todo» (en curso, terminada o con error) se guarda en `storage.local`. Al reabrir el popup se muestra el estado real («Descargando N links en segundo plano», o el resultado final) en vez de reiniciarse. El botón queda deshabilitado mientras hay una tanda en curso, para no lanzar dos a la vez.
+* popup: si el navegador interrumpe la tanda a mitad (por ejemplo, al cerrarse el worker), se avisa y se puede volver a pulsar «Descargar todo».
+
+
 ## [0.3.5](https://github.com/softwarePhoenixbox/redgifs-extension/compare/redgifs-extension-v0.3.4...redgifs-extension-v0.3.5) (2026-10-14)
 
 ### Changed

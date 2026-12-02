@@ -5,6 +5,7 @@ import { DEFAULT_DOWNLOAD_OPTIONS, normalizeDownloadOptions, type DownloadChoice
 import { popupMessage, type PopupLanguage } from '../../utils/popup-i18n';
 import type { LicenseState } from '../../utils/license';
 import { EDITION, HAS_PREMIUM } from '../../utils/edition';
+import { DOWNLOAD_ALL_JOB_KEY, isDownloadAllJob, type DownloadAllJob } from '../../utils/download-job';
 import { OutputFolderSettings } from './OutputFolderSettings';
 
 async function send(request: RgRequest, language: PopupLanguage): Promise<RgResponse> {
@@ -64,6 +65,8 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState<{ text: string; kind: 'ok' | 'error' } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [job, setJob] = useState<DownloadAllJob | null>(null);
+  const jobRunning = job?.state === 'running';
   const [gridSelectMode, setGridSelectMode] = useState(false);
   const [selectedCount, setSelectedCount] = useState(0);
   const [pendingCount, setPendingCount] = useState(0);
@@ -315,20 +318,38 @@ export default function App() {
     setBusy(false);
   }
 
-  async function handleDownloadAll() {
-    setBusy(true);
-    setStatus({ text: t('downloadStarting', { count: links.length }), kind: 'ok' });
-    const res = await send({ type: 'RG_DOWNLOAD_ALL' }, language);
-    if (res.ok) {
-      const metadataNote = res.without_metadata ? t('noMetadata', { count: res.without_metadata }) : '';
+  // El estado de «Descargar todo» vive en storage (lo escribe el background), así que al
+  // reabrir el popup se recupera lo que está pasando en vez de empezar de cero.
+  useEffect(() => {
+    const apply = (value: unknown) => setJob(isDownloadAllJob(value) ? value : null);
+    void browser.storage.local.get(DOWNLOAD_ALL_JOB_KEY).then(values => apply(values[DOWNLOAD_ALL_JOB_KEY]));
+    const onChanged = (changes: Record<string, { newValue?: unknown }>, area: string) => {
+      if (area === 'local' && DOWNLOAD_ALL_JOB_KEY in changes) apply(changes[DOWNLOAD_ALL_JOB_KEY].newValue);
+    };
+    browser.storage.onChanged.addListener(onChanged);
+    return () => browser.storage.onChanged.removeListener(onChanged);
+  }, []);
+
+  useEffect(() => {
+    if (!job) return;
+    if (job.state === 'running') {
+      setStatus({ text: t('downloadRunning', { count: job.total }), kind: 'ok' });
+    } else if (job.state === 'done') {
+      const metadataNote = job.withoutMetadata ? t('noMetadata', { count: job.withoutMetadata }) : '';
       setStatus({
-        text: t('downloadResult', { queued: res.queued ?? 0, failed: res.failed ?? 0, metadata: metadataNote }),
-        kind: res.without_metadata ? 'error' : 'ok',
+        text: t('downloadResult', { queued: job.queued, failed: job.failed, metadata: metadataNote }),
+        kind: job.withoutMetadata ? 'error' : 'ok',
       });
     } else {
-      setStatus({ text: t('selectionError', { error: res.error }), kind: 'error' });
+      setStatus({ text: job.error === 'interrupted' ? t('downloadInterrupted') : t('selectionError', { error: job.error }), kind: 'error' });
     }
-    setBusy(false);
+  }, [job, language]);
+
+  async function handleDownloadAll() {
+    setStatus({ text: t('downloadStarting', { count: links.length }), kind: 'ok' });
+    // El background arranca la tanda y responde enseguida; el avance llega por storage.
+    const res = await send({ type: 'RG_DOWNLOAD_ALL' }, language);
+    if (!res.ok) setStatus({ text: t('selectionError', { error: res.error }), kind: 'error' });
   }
 
   async function handleExport(format: ExportFormat) {
@@ -701,7 +722,7 @@ export default function App() {
           </button>
           {!basicEdition && <button
             onClick={() => (premium ? void handleDownloadAll() : lockedNotice())}
-            disabled={busy || links.length === 0}
+            disabled={busy || jobRunning || links.length === 0}
             style={{ flex: 1, background: '#2f6bff', color: '#fff', border: 'none', borderRadius: 4, padding: '6px 0', cursor: 'pointer', fontFamily: 'inherit' }}
           >
             {premium ? '' : '🔒 '}{t('downloadAll')}
